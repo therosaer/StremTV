@@ -1,0 +1,29 @@
+# Gradle / Kotlin build output and caches
+.gradle/
+.kotlin/
+build/
+*.apk
+*.aab
+
+# Machine-specific config (contains your local SDK path)
+local.properties
+
+# Signing material: never publish
+*.jks
+*.keystore
+keystore.properties
+
+# IDEs
+.idea/
+*.iml
+.vscode/
+
+# OS junk
+.DS_Store
+Thumbs.db
+
+# AI tooling
+.claude/
+
+# Scratch screenshots (curated ones live in screenshots/)
+/shot*.png
