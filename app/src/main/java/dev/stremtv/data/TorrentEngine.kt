@@ -15,6 +15,8 @@ import org.libtorrent4j.TorrentFlags
 import org.libtorrent4j.TorrentHandle
 import org.libtorrent4j.TorrentInfo
 import org.libtorrent4j.swig.partial_piece_info_vector
+import org.libtorrent4j.swig.peer_info
+import org.libtorrent4j.swig.peer_info_vector
 import org.libtorrent4j.swig.settings_pack
 import java.io.File
 import java.io.RandomAccessFile
@@ -50,8 +52,8 @@ class TorrentEngine(private val context: Context) {
         val fileSize = info.files().fileSize(fileIdx)
         val firstPiece = (fileOff / pieceLen).toInt()
         val lastPiece = ((fileOff + fileSize - 1) / pieceLen).toInt()
-        /** Largest urgent window in pieces; also how far ahead a new request may start and still count as "not a seek". */
-        val maxWindow = piecesFor(MAX_WINDOW_BYTES)
+        /** How far ahead (pieces) a new request may start and still count as playback carrying on rather than a seek. */
+        val maxWindow = piecesFor(SEEK_SLACK_BYTES)
         /** Start of the region where containers keep their index (MP4 moov / MKV cues). */
         val tailPiece = ((fileOff + fileSize - minOf(TAIL_BYTES, fileSize / 20).coerceAtLeast(1)) / pieceLen).toInt()
         /** Bumped by every new player request: only the newest one steers piece priorities. Probe requests never touch it. */
@@ -87,6 +89,9 @@ class TorrentEngine(private val context: Context) {
             setInteger(settings_pack.int_types.handshake_timeout.swigValue(), 7)          // default 10
             setInteger(settings_pack.int_types.request_timeout.swigValue(), 8)            // default 50: re-request a slow block fast
             setInteger(settings_pack.int_types.piece_timeout.swigValue(), 8)              // default 20
+            // Requests already sent to a peer can't be reordered, so an urgent block asked of a peer waits behind its
+            // whole queue. The default (3 s of that peer's speed) measured 2-5 s of backlog on fast peers; keep ~1 s.
+            setInteger(settings_pack.int_types.request_queue_time.swigValue(), 1)         // default 3
             setInteger(settings_pack.int_types.min_reconnect_time.swigValue(), 10)
             setBoolean(settings_pack.bool_types.announce_to_all_trackers.swigValue(), true)
             setBoolean(settings_pack.bool_types.announce_to_all_tiers.swigValue(), true)
@@ -150,6 +155,7 @@ class TorrentEngine(private val context: Context) {
         val info = ti!!
         val h = handle!!
 
+        lg("libtorrent ${runCatching { org.libtorrent4j.LibTorrent.version() }.getOrDefault("?")}")
         lg("metadata ready, pieceLen=${info.pieceLength()} peers=${runCatching { h.status().numPeers() }.getOrDefault(-1)}")
         val files = info.files()
         val idx = fileIdx?.takeIf { it in 0 until files.numFiles() } ?: (0 until files.numFiles())
@@ -238,13 +244,17 @@ class TorrentEngine(private val context: Context) {
     }
 
     /**
-     * The piece at [from] is needed right now; the following ones get deadlines spaced by how long a piece takes at the
-     * current speed. Unrealistically tight deadlines make libtorrent split bandwidth across all of them, which delays
-     * the first. Beyond the window, sequential order applies. Returns the window (pieces) and the spacing (ms).
+     * The piece at [from] is needed right now; the next few get deadlines spaced by how long a piece takes at the
+     * current speed. Beyond them, sequential order applies.
+     *
+     * Keep this window small. Urgent blocks skip the per-peer queue limit: libtorrent stops piling them onto its fastest
+     * peers only once their queue looks 2 s long, and its estimate leaves out what was already sent, so in practice it
+     * never stops. A 16 MB window (32 pieces of 512 KB) left 100-330 blocks queued on single peers, and any block that
+     * had to be asked for again waited behind all of them. Returns the window (pieces) and the spacing (ms).
      */
     private fun setDeadlines(a: Active, from: Int): Pair<Int, Int> {
         val rate = a.handle.status().downloadPayloadRate().toLong().let { if (it <= 0) ASSUMED_RATE else it.coerceAtLeast(MIN_RATE) }
-        val count = a.piecesFor((rate * WINDOW_SECONDS).coerceIn(MIN_WINDOW_BYTES, MAX_WINDOW_BYTES))
+        val count = a.piecesFor(URGENT_BYTES).coerceAtMost(4)
         val slotMs = (a.pieceLen * 1000 / rate).coerceIn(50, 10_000).toInt()
         var set = 0
         var p = from.coerceAtLeast(a.firstPiece)
@@ -281,6 +291,43 @@ class TorrentEngine(private val context: Context) {
     }
 
     /**
+     * One line about the peers, for working out why [piece] is late: how many are unchoked and have it, the fastest
+     * few, and every peer currently sending a block of it. Counts and speeds only, no addresses.
+     */
+    private fun peerReport(a: Active, piece: Int): String {
+        val v = peer_info_vector()
+        try {
+            a.handle.swig().get_peer_info(v)
+            val fChoked = peer_info.remote_choked.to_int()
+            val fSnubbed = peer_info.snubbed.to_int()
+            val fConnecting = peer_info.connecting.to_int() or peer_info.handshake.to_int()
+            val fUtp = peer_info.utp_socket.to_int()
+            class P(val kb: Int, val unchoked: Boolean, val has: Boolean, val q: Int, val qms: Long, val rtt: Int,
+                    val snub: Boolean, val utp: Boolean, val onPiece: Boolean, val block: Int, val prog: Int, val idleMs: Long, val timedOut: Int, val busy: Int)
+            val ps = List(v.size) { i ->
+                val p = v[i]
+                val f = p.get_flags()
+                val bits = p.get_pieces()
+                P(
+                    p.payload_down_speed / 1024, (f and fChoked) == 0 && (f and fConnecting) == 0,
+                    piece < bits.size() && bits.get_bit(piece), p.download_queue_length, p.downloadQueueMs(), p.rtt,
+                    (f and fSnubbed) != 0, (f and fUtp) != 0, p.downloading_piece_index == piece, p.downloading_block_index,
+                    p.downloading_progress, p.lastActiveMs(), p.timed_out_requests, p.busy_requests,
+                )
+            }
+            fun P.d() = "${kb}KB/s q=$q/${qms}ms rtt=$rtt" + (if (has) "" else " lacks") + (if (unchoked) "" else " choked") +
+                (if (snub) " snubbed" else "") + (if (utp) " utp" else "") + (if (timedOut > 0) " timedout=$timedOut" else "") +
+                (if (busy > 0) " busy=$busy" else "") + " idle=${idleMs}ms"
+            val ready = ps.filter { it.unchoked && it.has }
+            return "peers ${ps.size}, unchoked ${ps.count { it.unchoked }}, unchoked with piece ${ready.size}" +
+                (if (ps.any { it.onPiece }) "; sending it: " + ps.filter { it.onPiece }.joinToString { "block ${it.block} (${it.prog}B) from ${it.d()}" } else "") +
+                "; fastest: " + ps.sortedByDescending { it.kb }.take(4).joinToString { it.d() }
+        } finally {
+            v.delete()
+        }
+    }
+
+    /**
      * Take the last blocks of [piece] back from the slow peers holding them, so faster ones can be asked instead.
      *
      * Libtorrent only re-requests such blocks after its average time per urgent piece has passed. There is no average
@@ -299,7 +346,7 @@ class TorrentEngine(private val context: Context) {
                     (a.wantedFrom..a.lastPiece).firstOrNull { it != piece && !h.havePiece(it) }?.let(::listOf).orEmpty()
                 }
                 if (others.isEmpty()) return
-                Log.i(TAG, "request $gen: retrying stuck blocks of piece $piece ($blocks)")
+                Log.i(TAG, "request $gen: retrying stuck blocks of piece $piece ($blocks); ${runCatching { peerReport(a, piece) }.getOrElse { "no peer report: $it" }}")
                 h.clearPieceDeadlines()
                 others.forEach { h.setPieceDeadline(it, PROBE_DEADLINE_MS) }
                 // The cancel is queued by the first deadline above. The first blocking call returns once it is queued, the
@@ -431,7 +478,7 @@ class TorrentEngine(private val context: Context) {
                                 val b = runCatching { downloading(a) }.getOrNull()?.firstOrNull { it.piece == piece }
                                 if (now - lastTrace >= 2000) {
                                     lastTrace = now
-                                    Log.i(TAG, "request $myGen waiting ${now - w0}ms for piece $piece: ${b ?: "not started"}, rate=${runCatching { a.handle.status().downloadPayloadRate() / 1024 }.getOrDefault(-1)}KB/s")
+                                    Log.i(TAG, "request $myGen waiting ${now - w0}ms for piece $piece: ${b ?: "not started"}, rate=${runCatching { a.handle.status().downloadPayloadRate() / 1024 }.getOrDefault(-1)}KB/s; ${runCatching { peerReport(a, piece) }.getOrElse { "no peer report: $it" }}")
                                 }
                                 when {
                                     b == null || !b.stuck -> stuckSince = 0L
@@ -471,6 +518,9 @@ class TorrentEngine(private val context: Context) {
         }
     }
 
+    private fun peer_info.downloadQueueMs() = runCatching { get_download_queue_time() / 1_000_000 }.getOrDefault(-1)
+    private fun peer_info.lastActiveMs() = runCatching { get_last_active() / 1_000_000 }.getOrDefault(-1)
+
     private fun isVideo(p: String) = p.substringAfterLast('.').lowercase() in setOf("mkv", "mp4", "avi", "m4v", "mov", "webm", "ts")
     private fun mime(n: String) = when (n.substringAfterLast('.').lowercase()) {
         "mkv" -> "video/x-matroska"; "webm" -> "video/webm"; "avi" -> "video/x-msvideo"; else -> "video/mp4"
@@ -484,10 +534,9 @@ class TorrentEngine(private val context: Context) {
         private const val FIRST_DEADLINE_MS = 150
         /** How long a needed piece may have only unanswered requests left before they go to other peers. */
         private const val STUCK_MS = 1_500L
-        /** Urgent window: what the current speed delivers in this many seconds, within the byte limits below. */
-        private const val WINDOW_SECONDS = 4L
-        private const val MIN_WINDOW_BYTES = 4L * 1024 * 1024
-        private const val MAX_WINDOW_BYTES = 16L * 1024 * 1024
+        /** Urgent window: at least 2 pieces, at most 4, about this many bytes in between. See setDeadlines. */
+        private const val URGENT_BYTES = 2L * 1024 * 1024
+        private const val SEEK_SLACK_BYTES = 16L * 1024 * 1024
         /** Bytes per second to plan with until there is a measurement. */
         private const val ASSUMED_RATE = 1024L * 1024
         private const val MIN_RATE = 256L * 1024
