@@ -25,14 +25,16 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.Icon
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -43,6 +45,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.Color
@@ -64,8 +67,10 @@ import dev.stremtv.data.info
 import dev.stremtv.data.pickBest
 import dev.stremtv.data.sortStreams
 import dev.stremtv.data.Video
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 data class PlayRequest(
     val meta: MetaPreview,
@@ -89,7 +94,9 @@ fun DetailScreen(vm: AppViewModel, preview: MetaPreview, onPlay: (PlayRequest) -
     var failed by remember { mutableStateOf(false) }
     var season by remember { mutableIntStateOf(1) }
     var picking by remember { mutableStateOf<Video?>(null) }       // episode / movie being resolved
-    var streams by remember { mutableStateOf<List<Pair<String, Stream>>?>(null) }
+    var streams by remember { mutableStateOf<List<Pair<String, Stream>>>(emptyList()) }
+    var searching by remember { mutableStateOf(false) }            // some addons haven't answered yet
+    var search by remember { mutableStateOf<Job?>(null) }
     val scope = rememberCoroutineScope()
     val saved = remember(preview.id) { vm.libraryItem(preview.id) }
     val playFocus = remember { FocusRequester() }
@@ -105,12 +112,7 @@ fun DetailScreen(vm: AppViewModel, preview: MetaPreview, onPlay: (PlayRequest) -
     // Land on the Play button as soon as it exists so a single OK press starts playback.
     LaunchedEffect(meta) { if (meta != null || failed) { delay(50); runCatching { playFocus.requestFocus() } } }
 
-    BackHandler(enabled = picking != null) { picking = null; streams = null }
-
-    fun resolve(video: Video) {
-        picking = video; streams = null
-        scope.launch { streams = vm.repo.streams(preview.type, video.id) }
-    }
+    BackHandler(enabled = picking != null) { search?.cancel(); picking = null }
 
     val m = meta
     val isSeries = preview.type == "series"
@@ -130,25 +132,46 @@ fun DetailScreen(vm: AppViewModel, preview: MetaPreview, onPlay: (PlayRequest) -
         dev.stremtv.data.WatchedBits.watchedSet(w, m?.videos?.map { it.id }.orEmpty())
     }
 
-    fun play(v: Video, s: Pair<String, Stream>) {
+    fun play(v: Video, s: Pair<String, Stream>, auto: Boolean = false) {
         val st = s.second
         if (st.url == null && st.infoHash == null) return
+        if (picking?.id != v.id) return   // picker already closed (it still takes key presses while fading out)
+        search?.cancel()
         val start = if (saved?.videoId == v.id) saved.timeOffset else 0L
         val title = if (isSeries && v.season != null) "${preview.name} — S${v.season}:E${v.episode} ${v.label}" else preview.name
-        prefs.lastAddon = s.first; prefs.lastRes = st.info().res
+        // Auto-pick may settle for another addon when the usual one is slow; don't let that replace the user's choice.
+        if (!auto || prefs.lastAddon == null) { prefs.lastAddon = s.first; prefs.lastRes = st.info().res }
         onPlay(PlayRequest(
             preview, v.id, title, st.url, start, st.infoHash, st.fileIdx,
             st.sources.filter { it.startsWith("tracker:") }.map { it.removePrefix("tracker:") },
             episodeList, s.first, st.info().res, m?.videos?.map { it.id }.orEmpty(),
         ))
-        picking = null; streams = null
+        picking = null
     }
 
-    // Optional: skip the picker when one stream is clearly good.
-    LaunchedEffect(streams) {
-        val list = streams ?: return@LaunchedEffect
-        val v = picking ?: return@LaunchedEffect
-        if (prefs.autoPick) pickBest(list, prefs.lastAddon, prefs.lastRes)?.let { play(v, it) }
+    /** Find streams for [video], replacing any search still running so its results can't land under this title. */
+    fun resolve(video: Video) {
+        search?.cancel()
+        picking = video; streams = emptyList(); searching = true
+        search = scope.launch {
+            val answered = mutableSetOf<String>()
+            fun best() = pickBest(streams, prefs.lastAddon, prefs.lastRes)
+            var grace: Job? = null
+            vm.repo.streamBatches(preview.type, video.id).collect { batch ->
+                answered += batch.addon
+                if (batch.streams.isNotEmpty()) streams = streams + batch.streams
+                // Optional: skip the picker when one stream is clearly good. Give other addons a moment to beat it,
+                // and the user's usual addon a little longer.
+                if (prefs.autoPick && grace == null && best() != null) grace = launch {
+                    delay(2_000)
+                    val usual = prefs.lastAddon
+                    if (usual != null) withTimeoutOrNull(3_000) { while (usual !in answered) delay(100) }
+                    best()?.let { play(video, it, auto = true) }
+                }
+            }
+            searching = false
+            if (prefs.autoPick) best()?.let { play(video, it, auto = true) }
+        }
     }
 
     BoxWithConstraints(Modifier.fillMaxSize()) {
@@ -228,7 +251,7 @@ fun DetailScreen(vm: AppViewModel, preview: MetaPreview, onPlay: (PlayRequest) -
         if (picking != null) lastPicked = picking
         AnimatedVisibility(visible = picking != null, enter = fadeIn(tween(200)), exit = fadeOut(tween(180))) {
             val v = lastPicked
-            if (v != null) StreamPicker(streams, prefs.lastAddon, prefs.lastRes) { s -> play(v, s) }
+            if (v != null) key(v.id) { StreamPicker(streams, searching, prefs.lastAddon, prefs.lastRes) { s -> play(v, s) } }
         }
     }
 }
@@ -303,19 +326,42 @@ private fun EpisodeCard(v: Video, fallbackImage: String?, watched: Boolean, onCl
 
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
-private fun StreamPicker(streams: List<Pair<String, Stream>>?, preferAddon: String?, preferRes: String?, onPick: (Pair<String, Stream>) -> Unit) {
+private fun StreamPicker(streams: List<Pair<String, Stream>>, searching: Boolean, preferAddon: String?, preferRes: String?, onPick: (Pair<String, Stream>) -> Unit) {
     Box(Modifier.fillMaxSize().background(Color.Black.copy(.88f)), contentAlignment = Alignment.Center) {
         Column(Modifier.width(760.dp).fillMaxHeight(.8f)) {
-            Text("Choose a stream", fontSize = 24.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(bottom = 12.dp))
+            val listState = rememberLazyListState()
+            val more by remember { derivedStateOf { listState.canScrollBackward } }
+            Row(Modifier.fillMaxWidth().padding(bottom = 12.dp), Arrangement.SpaceBetween, Alignment.CenterVertically) {
+                Text("Choose a stream", fontSize = 24.sp, fontWeight = FontWeight.Medium)
+                if (streams.isNotEmpty()) Text(
+                    listOfNotNull("More above ↑".takeIf { more }, "Searching more addons…".takeIf { searching }).joinToString("  ·  "),
+                    fontSize = 14.sp, color = TextSecondary,
+                )
+            }
             when {
-                streams == null -> Text("Finding streams…", color = TextSecondary)
+                streams.isEmpty() && searching -> Text("Finding streams…", color = TextSecondary)
                 streams.isEmpty() -> Text("No streams found. Add a torrent addon (e.g. Torrentio) in your Stremio account.", color = TextSecondary)
                 else -> {
                   val sorted = remember(streams) { sortStreams(streams, preferAddon, preferRes) }
-                  val first = remember { androidx.compose.ui.focus.FocusRequester() }
-                  androidx.compose.runtime.LaunchedEffect(sorted) { runCatching { first.requestFocus() } }
-                  LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    itemsIndexed(sorted) { i, s ->
+                  // Results only ever get appended, so arrival order is a stable, unique key (addons can repeat a stream).
+                  // It keeps the selection on the same stream when better ones are sorted in above it.
+                  val ids = remember(streams) {
+                      java.util.IdentityHashMap<Pair<String, Stream>, Int>().apply { streams.forEachIndexed { i, s -> put(s, i) } }
+                  }
+                  val firstId = remember { ids[sorted.first()] }
+                  var focusedId by remember { mutableStateOf(firstId) }
+                  val first = remember { FocusRequester() }
+                  LaunchedEffect(Unit) { runCatching { first.requestFocus() } }
+                  LaunchedEffect(sorted) {
+                      val at = sorted.indexOfFirst { ids[it] == focusedId }
+                      val shown = listState.layoutInfo.let { l ->
+                          l.visibleItemsInfo.any { it.key == focusedId && it.offset >= 0 && it.offset + it.size <= l.viewportEndOffset }
+                      }
+                      if (at >= 0 && !shown) listState.scrollToItem(at)
+                  }
+                  LazyColumn(state = listState, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(sorted, key = { ids.getValue(it) }) { s ->
+                        val id = ids.getValue(s)
                         Surface(
                             onClick = { onPick(s) },
                             shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(12.dp)),
@@ -324,7 +370,8 @@ private fun StreamPicker(streams: List<Pair<String, Stream>>?, preferAddon: Stri
                                 focusedContainerColor = Color.White, focusedContentColor = Color.Black,
                             ),
                             scale = ClickableSurfaceDefaults.scale(focusedScale = 1.02f),
-                            modifier = (if (i == 0) Modifier.focusRequester(first) else Modifier).fillMaxWidth(),
+                            modifier = (if (id == firstId) Modifier.focusRequester(first) else Modifier)
+                                .onFocusChanged { if (it.isFocused) focusedId = id }.fillMaxWidth(),
                         ) {
                             Column(Modifier.padding(16.dp)) {
                                 val inf = s.second.info()

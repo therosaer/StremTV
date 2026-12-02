@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -24,6 +25,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
@@ -49,14 +51,19 @@ import dev.stremtv.data.MetaPreview
 fun RemoteImage(
     url: String?, modifier: Modifier, w: Int, h: Int,
     scale: ContentScale = ContentScale.Crop, cornerPx: Float = 0f, alignment: Alignment = Alignment.Center,
+    onError: (() -> Unit)? = null,
+    onBitmap: ((android.graphics.Bitmap) -> Unit)? = null,
 ) {
     val ctx = LocalContext.current
-    val req = remember(url, w, h, cornerPx) {
-        ImageRequest.Builder(ctx).data(url).size(Size(w, h)).allowHardware(true)
+    val req = remember(url, w, h, cornerPx, onBitmap != null) {
+        // Text detection reads pixels, which hardware bitmaps do not allow.
+        ImageRequest.Builder(ctx).data(url).size(Size(w, h)).allowHardware(onBitmap == null)
             .apply { if (cornerPx > 0f) transformations(RoundedCornersTransformation(cornerPx)) }
             .build()
     }
-    AsyncImage(model = req, contentDescription = null, modifier = modifier, contentScale = scale, alignment = alignment)
+    AsyncImage(model = req, contentDescription = null, modifier = modifier, contentScale = scale, alignment = alignment,
+        onError = onError?.let { cb -> { _ -> cb() } },
+        onSuccess = onBitmap?.let { cb -> { st -> (st.result.drawable as? android.graphics.drawable.BitmapDrawable)?.bitmap?.let(cb) } })
 }
 
 /**
@@ -86,7 +93,7 @@ internal fun FocusLift(
 }
 
 private val PosterRing = RoundedCornerShape(14.dp)
-private val LandscapeRing = RoundedCornerShape(16.dp)
+private val LandscapeRing = RoundedCornerShape(12.dp)
 
 /** Portrait poster: scales up on focus; reports focus so the hero can follow. */
 @Composable
@@ -118,21 +125,57 @@ fun LandscapeCard(
     onFocus: (MetaPreview) -> Unit = {},
     onClick: () -> Unit,
 ) {
-    Column(modifier.width(300.dp)) {
+    var backdropFailed by remember(item.background) { mutableStateOf(false) }
+    // null = still scanning the backdrop for baked-in title text; the overlay waits so it never flashes.
+    var hasTitleArt by remember(item.background) { mutableStateOf(item.background?.let { TitleDetector.cached(it) }) }
+    Column(modifier.width(190.dp)) {
         FocusLift(
             Modifier.fillMaxWidth().aspectRatio(16f / 9f),
-            1.06f, LandscapeRing, { if (it) onFocus(item) }, onClick,
+            1.05f, LandscapeRing, { if (it) onFocus(item) }, onClick,
         ) {
-            RemoteImage(item.background ?: item.poster, Modifier.fillMaxWidth().fillMaxHeight(), 640, 360, cornerPx = 34f)
+            // Dark base shows while a backdrop loads and behind the poster fallback.
+            Box(Modifier.matchParentSize().background(Raised, LandscapeRing))
+            if (item.background != null && !backdropFailed) {
+                RemoteImage(
+                    item.background, Modifier.fillMaxWidth().fillMaxHeight(), 640, 360, cornerPx = 24f,
+                    onError = { backdropFailed = true },
+                    onBitmap = if (hasTitleArt == null) { bmp -> TitleDetector.detect(item.background, bmp) { hasTitleArt = it } } else null,
+                )
+                // Apple-TV-style title treatment, only when the artwork has no title of its own: the show's logo
+                // (or its name as text) over a soft bottom scrim.
+                if (hasTitleArt == false) Box(
+                    Modifier.align(Alignment.BottomCenter).fillMaxWidth().fillMaxHeight(.6f).background(
+                        Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(.72f))),
+                        RoundedCornerShape(bottomStart = 12.dp, bottomEnd = 12.dp),
+                    )
+                )
+                val logo = item.logo ?: if (item.id.startsWith("tt")) "https://images.metahub.space/logo/medium/${item.id}/img" else null
+                var logoFailed by remember(logo) { mutableStateOf(false) }
+                if (hasTitleArt != false) Unit
+                else if (logo != null && !logoFailed) {
+                    RemoteImage(
+                        logo, Modifier.align(Alignment.BottomStart).padding(start = 12.dp, bottom = 12.dp).fillMaxWidth(.62f).height(40.dp),
+                        400, 120, scale = ContentScale.Fit, alignment = Alignment.BottomStart, onError = { logoFailed = true },
+                    )
+                } else {
+                    Text(
+                        item.name, Modifier.align(Alignment.BottomStart).padding(start = 12.dp, end = 12.dp, bottom = 12.dp),
+                        maxLines = 2, overflow = TextOverflow.Ellipsis, fontSize = 15.sp, fontWeight = FontWeight.Bold,
+                    )
+                }
+            } else {
+                // No landscape art anywhere: show the whole portrait poster instead of cropping it.
+                RemoteImage(item.poster, Modifier.fillMaxSize().padding(vertical = 6.dp), 270, 270, scale = ContentScale.Fit)
+            }
             progress?.let { ProgressBar(it, Modifier.align(Alignment.BottomStart)) }
         }
         Text(
-            item.name, Modifier.padding(top = 12.dp, start = 4.dp),
-            maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 16.sp, fontWeight = FontWeight.Medium,
+            item.name, Modifier.padding(top = 8.dp, start = 2.dp),
+            maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 13.sp, fontWeight = FontWeight.Medium,
         )
         Text(
-            subtitle, Modifier.padding(start = 4.dp),
-            maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 14.sp, color = TextMuted,
+            subtitle, Modifier.padding(start = 2.dp),
+            maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 11.sp, color = TextMuted,
         )
     }
 }

@@ -93,7 +93,7 @@ branding/                          logo mark and banner (SVG + PNG)
 ## Tech stack
 
 Kotlin 2.0 · Jetpack Compose + TV Material · Media3 ExoPlayer · jellyfin media3 FFmpeg decoder · libtorrent4j ·
-OkHttp · kotlinx.serialization · Coil · DataStore
+OkHttp · kotlinx.serialization · Coil · DataStore · ML Kit text recognition (on-device)
 
 ## Legal and responsible use
 

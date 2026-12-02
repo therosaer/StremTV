@@ -14,6 +14,7 @@ import org.libtorrent4j.Sha1Hash
 import org.libtorrent4j.TorrentFlags
 import org.libtorrent4j.TorrentHandle
 import org.libtorrent4j.TorrentInfo
+import org.libtorrent4j.swig.partial_piece_info_vector
 import org.libtorrent4j.swig.settings_pack
 import java.io.File
 import java.io.RandomAccessFile
@@ -31,7 +32,8 @@ import kotlin.coroutines.coroutineContext
  */
 class TorrentEngine(private val context: Context) {
 
-    class Session(val url: String, val handle: TorrentHandle, val fileName: String) {
+    /** [probeUrl] serves the same bytes as [url], but reading it never moves the player's download position. */
+    class Session(val url: String, val probeUrl: String, val handle: TorrentHandle, val fileName: String) {
         val peers: Int get() = runCatching { handle.status().numPeers() }.getOrDefault(0)
         val downSpeed: Int get() = runCatching { handle.status().downloadRate() }.getOrDefault(0)
         val progress: Float get() = runCatching { handle.status().progress() }.getOrDefault(0f)
@@ -48,11 +50,21 @@ class TorrentEngine(private val context: Context) {
         val fileSize = info.files().fileSize(fileIdx)
         val firstPiece = (fileOff / pieceLen).toInt()
         val lastPiece = ((fileOff + fileSize - 1) / pieceLen).toInt()
-        /** Urgent (deadline) window: ~8 MB regardless of piece size. Too many urgent pieces split bandwidth and delay the first one. */
-        val window = (8L * 1024 * 1024 / pieceLen).toInt().coerceIn(3, 12)
-        /** Bumped by every new HTTP request: only the newest one (the player's current position) steers piece priorities. */
+        /** Largest urgent window in pieces; also how far ahead a new request may start and still count as "not a seek". */
+        val maxWindow = piecesFor(MAX_WINDOW_BYTES)
+        /** Start of the region where containers keep their index (MP4 moov / MKV cues). */
+        val tailPiece = ((fileOff + fileSize - minOf(TAIL_BYTES, fileSize / 20).coerceAtLeast(1)) / pieceLen).toInt()
+        /** Bumped by every new player request: only the newest one steers piece priorities. Probe requests never touch it. */
         val gen = java.util.concurrent.atomic.AtomicInteger()
-        @Volatile var focus = -1
+        /** Playback position (piece) the wanted pieces and deadlines are aimed at. Guarded by this object's monitor. */
+        var focus = firstPiece
+        /** Everything from this piece on is wanted; what's before it is skipped. Guarded by this object's monitor. */
+        var wantedFrom = firstPiece
+        /** True while the deadlines point at the container index instead of [focus]. Guarded by this object's monitor. */
+        var onIndex = false
+
+        fun piecesFor(bytes: Long) = ((bytes + pieceLen - 1) / pieceLen).toInt().coerceIn(2, 64)
+        fun isIndex(piece: Int) = piece >= tailPiece && piece > firstPiece
     }
 
     /**
@@ -103,7 +115,7 @@ class TorrentEngine(private val context: Context) {
         // afterwards discards every peer connection made while waiting, and the swarm has to be found a second time.)
         status = "Finding peers…"
         val t0 = System.currentTimeMillis()
-        fun lg(m: String) = Log.i("TorrentEngine", "+${System.currentTimeMillis() - t0}ms $m")
+        fun lg(m: String) = Log.i(TAG, "+${System.currentTimeMillis() - t0}ms $m")
         session.download(magnet, dir, TorrentFlags.SEQUENTIAL_DOWNLOAD)
         val hash = Sha1Hash.parseHex(infoHash.lowercase())
         var handle: TorrentHandle? = null
@@ -147,43 +159,164 @@ class TorrentEngine(private val context: Context) {
         h.prioritizeFiles(Array(files.numFiles()) { if (it == idx) Priority.DEFAULT else Priority.IGNORE })
 
         val active = Active(infoHash.lowercase(), h, info, idx, File(dir, files.filePath(idx)))
-        // Container header up front, plus the tail (MP4 moov / MKV cues) shortly after.
-        prefetch(active, active.firstPiece, reset = true)
-        lg("file idx=$idx size=${files.fileSize(idx)} window=${active.window}")
+        // Container header first, then the last piece (MP4 moov / MKV cues) once the opening window is on its way.
+        synchronized(active) {
+            runCatching {
+                aimAt(active, active.firstPiece)
+                val (count, slotMs) = setDeadlines(active, active.firstPiece)
+                if (!h.havePiece(active.lastPiece) && active.lastPiece >= active.firstPiece + count) {
+                    h.setPieceDeadline(active.lastPiece, FIRST_DEADLINE_MS + count * slotMs)
+                }
+            }.onFailure { Log.w(TAG, "initial priorities failed", it) }
+        }
+        lg("file idx=$idx size=${files.fileSize(idx)} pieces=${active.firstPiece}..${active.lastPiece} index from ${active.tailPiece}")
         current = active
         status = "Buffering…"
-        Session("http://127.0.0.1:${startServer()}/video", h, files.filePath(idx).substringAfterLast('/'))
+        val base = "http://127.0.0.1:${startServer()}"
+        Session("$base/video", "$base$PROBE_PATH", h, files.filePath(idx).substringAfterLast('/'))
     }
 
     /**
-     * Give the pieces the player needs next increasing urgency (staggered deadlines, earliest first). Libtorrent then
-     * requests them from the fastest peers; everything beyond the window follows in sequential order.
+     * A new player request arrived. Decide whether it is a seek (re-aim everything), a detour to the container index
+     * (make those pieces urgent, but keep the playback pieces wanted) or just a reconnect near the current position.
      */
-    private fun prefetch(a: Active, from: Int, reset: Boolean = false) {
+    private fun beginRequest(a: Active, piece: Int): Int = synchronized(a) {
+        val gen = a.gen.incrementAndGet()
         runCatching {
-            if (reset) {
+            if (a.isIndex(piece)) {
+                Log.i(TAG, "request $gen: index read at piece $piece (playback stays at ${a.focus})")
                 a.handle.clearPieceDeadlines()
-                // Sequential download starts at the first wanted piece: un-want everything behind the playhead (keeping the
-                // tail for MP4 moov / MKV cues) so bandwidth isn't spent filling the start of the file after a seek / resume.
-                val pr = Array(a.info.numPieces()) { Priority.IGNORE }
-                for (q in (from - 1).coerceAtLeast(a.firstPiece)..a.lastPiece) pr[q] = Priority.DEFAULT
-                for (q in (a.lastPiece - 2).coerceAtLeast(a.firstPiece)..a.lastPiece) pr[q] = Priority.DEFAULT
-                a.handle.prioritizePieces(pr)
+                applyPriorities(a)
+                a.onIndex = true
+            } else {
+                if (piece < a.focus || piece > a.focus + a.maxWindow) {
+                    Log.i(TAG, "request $gen: priority reset, piece ${a.focus} -> $piece")
+                    aimAt(a, piece)
+                } else if (a.onIndex) {
+                    Log.i(TAG, "request $gen: back from index to piece $piece")
+                    a.handle.clearPieceDeadlines()
+                    applyPriorities(a)
+                }
+                a.onIndex = false
+                a.focus = piece
             }
-            var set = 0
-            var p = from.coerceAtLeast(a.firstPiece)
-            val scanLimit = minOf(a.lastPiece, p + a.window * 4)
-            while (set < a.window && p <= scanLimit) {
-                if (!a.handle.havePiece(p)) { a.handle.setPieceDeadline(p, 150 + set * 250); set++ }
-                p++
+            setDeadlines(a, piece)
+        }.onFailure { Log.w(TAG, "request $gen: steering failed", it) }
+        gen
+    }
+
+    /** Keep the urgent window moving with request [gen]. Does nothing once a newer player request has taken over. */
+    private fun advance(a: Active, gen: Int, piece: Int) {
+        synchronized(a) {
+            if (a.gen.get() != gen) return
+            runCatching {
+                if (!a.onIndex) a.focus = piece
+                setDeadlines(a, piece)
             }
-            for (j in 0 until 2) {
-                val t = a.lastPiece - j
-                if (t >= from && !a.handle.havePiece(t)) a.handle.setPieceDeadline(t, 2500 + j * 500)
-            }
-            a.focus = from
         }
     }
+
+    /**
+     * Sequential download starts at the first wanted piece: un-want everything behind [from] (keeping the container
+     * index) so bandwidth isn't spent filling the start of the file after a seek / resume. Call with [a] locked.
+     */
+    private fun aimAt(a: Active, from: Int) {
+        a.handle.clearPieceDeadlines()
+        a.wantedFrom = (from - 1).coerceAtLeast(a.firstPiece)
+        applyPriorities(a)
+    }
+
+    /**
+     * Must follow every removal of deadlines: libtorrent drops each affected piece to its *lowest* priority, so without
+     * this the pieces playback needs next would be downloaded last. Call with [a] locked, before setting new deadlines.
+     */
+    private fun applyPriorities(a: Active) {
+        val pr = Array(a.info.numPieces()) { Priority.IGNORE }
+        for (q in a.wantedFrom..a.lastPiece) pr[q] = Priority.DEFAULT
+        for (q in a.tailPiece..a.lastPiece) pr[q] = Priority.DEFAULT
+        a.handle.prioritizePieces(pr)
+    }
+
+    /**
+     * The piece at [from] is needed right now; the following ones get deadlines spaced by how long a piece takes at the
+     * current speed. Unrealistically tight deadlines make libtorrent split bandwidth across all of them, which delays
+     * the first. Beyond the window, sequential order applies. Returns the window (pieces) and the spacing (ms).
+     */
+    private fun setDeadlines(a: Active, from: Int): Pair<Int, Int> {
+        val rate = a.handle.status().downloadPayloadRate().toLong().let { if (it <= 0) ASSUMED_RATE else it.coerceAtLeast(MIN_RATE) }
+        val count = a.piecesFor((rate * WINDOW_SECONDS).coerceIn(MIN_WINDOW_BYTES, MAX_WINDOW_BYTES))
+        val slotMs = (a.pieceLen * 1000 / rate).coerceIn(50, 10_000).toInt()
+        var set = 0
+        var p = from.coerceAtLeast(a.firstPiece)
+        val scanLimit = minOf(a.lastPiece, p + count * 2)
+        while (set < count && p <= scanLimit) {
+            if (!a.handle.havePiece(p)) { a.handle.setPieceDeadline(p, FIRST_DEADLINE_MS + set * slotMs); set++ }
+            p++
+        }
+        return count to slotMs
+    }
+
+    /** Block counts of a piece that is being downloaded. */
+    private class Blocks(val piece: Int, val total: Int, val finished: Int, val writing: Int, val requested: Int) {
+        /** Nothing left to ask for, only blocks some peer still owes us. */
+        val stuck get() = requested > 0 && total - finished - writing - requested <= 0
+        override fun toString() = "$finished done, $writing writing, $requested requested of $total"
+    }
+
+    /**
+     * Pieces in progress. Reads the native list directly: TorrentHandle.getDownloadQueue() returns items that point into
+     * a vector the garbage collector may free while they're still in use.
+     */
+    private fun downloading(a: Active): List<Blocks> {
+        val v = partial_piece_info_vector()
+        try {
+            a.handle.swig().get_download_queue(v)
+            return List(v.size) { i ->
+                val q = v[i]
+                Blocks(q.piece_index, q.blocks_in_piece, q.finished, q.writing, q.requested)
+            }
+        } finally {
+            v.delete()
+        }
+    }
+
+    /**
+     * Take the last blocks of [piece] back from the slow peers holding them, so faster ones can be asked instead.
+     *
+     * Libtorrent only re-requests such blocks after its average time per urgent piece has passed. There is no average
+     * until the first one completes (so that one can hang on a few blocks while later pieces finish), and one slow piece
+     * then stretches the delay for all the next. There's no direct way to cancel a request, but when the first deadline
+     * is added to an empty list, libtorrent cancels all requests for pieces without one. So: briefly give deadlines to
+     * every other piece in progress, leave [piece] out, then make it urgent again. A cancelled block that still arrives
+     * first is used.
+     */
+    private fun retryStuckBlocks(a: Active, gen: Int, piece: Int, blocks: Blocks) {
+        synchronized(a) {
+            if (current !== a || a.gen.get() != gen) return
+            runCatching {
+                val h = a.handle
+                val others = downloading(a).map { it.piece }.filter { it != piece }.ifEmpty {
+                    (a.wantedFrom..a.lastPiece).firstOrNull { it != piece && !h.havePiece(it) }?.let(::listOf).orEmpty()
+                }
+                if (others.isEmpty()) return
+                Log.i(TAG, "request $gen: retrying stuck blocks of piece $piece ($blocks)")
+                h.clearPieceDeadlines()
+                others.forEach { h.setPieceDeadline(it, PROBE_DEADLINE_MS) }
+                // The cancel is queued by the first deadline above. The first blocking call returns once it is queued, the
+                // second once it has run; only then may this piece get its deadline back, or it would be spared too.
+                h.havePiece(piece)
+                h.havePiece(piece)
+                h.setPieceDeadline(piece, FIRST_DEADLINE_MS)
+                others.forEach { h.resetPieceDeadline(it) }
+                applyPriorities(a)
+                setDeadlines(a, piece)
+            }.onFailure { Log.w(TAG, "request $gen: retry failed", it) }
+        }
+    }
+
+    /** Is [piece] already inside the player's urgent range? A probe must not relax its deadline. Call with [a] locked. */
+    private fun urgent(a: Active, piece: Int) =
+        if (a.onIndex) a.isIndex(piece) else piece in a.focus..(a.focus + a.maxWindow)
 
     /** Stop only if [hash] is still the active torrent (a newer one may have replaced it). */
     fun stopIf(hash: String) { if (current?.hash == hash.lowercase()) stop() }
@@ -227,6 +360,7 @@ class TorrentEngine(private val context: Context) {
             if (line.startsWith("Range:", true)) range = line.substringAfter(':').trim()
         }
         val head = request.startsWith("HEAD")
+        val probe = request.split(' ').getOrNull(1) == PROBE_PATH
         val total = a.info.files().fileSize(a.fileIdx)
         var start = 0L
         var end = total - 1
@@ -251,10 +385,9 @@ class TorrentEngine(private val context: Context) {
 
         val pl = a.pieceLen
         val fileOff = a.fileOff
-        val myGen = a.gen.incrementAndGet()
-        // A seek / new request far from the current look-ahead window: drop the old urgency, re-aim at the new position.
-        val startPiece = ((fileOff + start) / pl).toInt()
-        if (startPiece < a.focus || startPiece > a.focus + a.window) prefetch(a, startPiece, reset = true)
+        // Probes (subtitle hashing) are passengers: they neither move the download position nor replace the player's request.
+        val myGen = if (probe) -1 else beginRequest(a, ((fileOff + start) / pl).toInt())
+        val probeStart = System.currentTimeMillis()
 
         var raf: RandomAccessFile? = null
         val buf = ByteArray(256 * 1024)
@@ -264,21 +397,55 @@ class TorrentEngine(private val context: Context) {
         try {
             while (pos <= end && current === a) {
                 val piece = ((fileOff + pos) / pl).toInt()
+                val have = a.handle.havePiece(piece)
                 if (piece != lastPiece) {
                     lastPiece = piece
-                    if (a.gen.get() == myGen) prefetch(a, piece)
-                    lastKick = System.currentTimeMillis()
+                    // Every call crosses into libtorrent, so don't re-aim for each small piece while catching up on finished ones.
+                    val now = System.currentTimeMillis()
+                    if (!probe && (!have || now - lastKick > 500)) { advance(a, myGen, piece); lastKick = now }
                 }
-                if (!a.handle.havePiece(piece)) {
+                if (!have) {
                     val w0 = System.currentTimeMillis()
+                    var lastCheck = w0
+                    var lastTrace = w0
+                    var stuckSince = 0L
                     while (current === a && !a.handle.havePiece(piece)) {
-                        // A newer request has taken over (the player seeked / reopened): this socket is stale.
-                        if (a.gen.get() != myGen) return
                         val now = System.currentTimeMillis()
-                        if (now - lastKick > 2000) { prefetch(a, piece); lastKick = now }
+                        if (probe) {
+                            if (now - probeStart > PROBE_TIMEOUT_MS) { Log.i(TAG, "probe gave up on piece $piece"); return }
+                            // Relaxed deadline: gets fetched, but never ahead of what the player is waiting for.
+                            // Repeated because a seek clears all deadlines.
+                            if (now - lastKick > 2000) {
+                                synchronized(a) { runCatching { if (!urgent(a, piece)) a.handle.setPieceDeadline(piece, PROBE_DEADLINE_MS) } }
+                                lastKick = now
+                            }
+                        } else {
+                            // A newer request has taken over (the player seeked / reopened): this socket is stale.
+                            if (a.gen.get() != myGen) {
+                                Log.i(TAG, "request $myGen cancelled after ${now - w0}ms on piece $piece (now ${a.gen.get()})")
+                                return
+                            }
+                            if (now - lastKick > 2000) { advance(a, myGen, piece); lastKick = now }
+                            if (now - lastCheck >= 250) {
+                                lastCheck = now
+                                val b = runCatching { downloading(a) }.getOrNull()?.firstOrNull { it.piece == piece }
+                                if (now - lastTrace >= 2000) {
+                                    lastTrace = now
+                                    Log.i(TAG, "request $myGen waiting ${now - w0}ms for piece $piece: ${b ?: "not started"}, rate=${runCatching { a.handle.status().downloadPayloadRate() / 1024 }.getOrDefault(-1)}KB/s")
+                                }
+                                when {
+                                    b == null || !b.stuck -> stuckSince = 0L
+                                    stuckSince == 0L -> stuckSince = now
+                                    now - stuckSince >= STUCK_MS -> {
+                                        retryStuckBlocks(a, myGen, piece, b)
+                                        stuckSince = now + STUCK_MS   // give the new requests twice as long
+                                    }
+                                }
+                            }
+                        }
                         Thread.sleep(40)
                     }
-                    Log.i("TorrentEngine", "waited ${System.currentTimeMillis() - w0}ms for piece $piece (pos=$pos) peers=${runCatching { a.handle.status().numPeers() }.getOrDefault(-1)} rate=${runCatching { a.handle.status().downloadRate() / 1024 }.getOrDefault(-1)}KB/s")
+                    Log.i(TAG, "${if (probe) "probe" else "request $myGen"} waited ${System.currentTimeMillis() - w0}ms for piece $piece (pos=$pos) peers=${runCatching { a.handle.status().numPeers() }.getOrDefault(-1)} rate=${runCatching { a.handle.status().downloadRate() / 1024 }.getOrDefault(-1)}KB/s")
                     if (current !== a) break
                 }
                 // Serve everything contiguous that's already on disk (up to the buffer size) in one read.
@@ -310,6 +477,22 @@ class TorrentEngine(private val context: Context) {
     }
 
     companion object {
+        private const val TAG = "TorrentEngine"
+        private const val PROBE_PATH = "/probe"
+        private const val PROBE_TIMEOUT_MS = 15_000L
+        private const val PROBE_DEADLINE_MS = 15_000
+        private const val FIRST_DEADLINE_MS = 150
+        /** How long a needed piece may have only unanswered requests left before they go to other peers. */
+        private const val STUCK_MS = 1_500L
+        /** Urgent window: what the current speed delivers in this many seconds, within the byte limits below. */
+        private const val WINDOW_SECONDS = 4L
+        private const val MIN_WINDOW_BYTES = 4L * 1024 * 1024
+        private const val MAX_WINDOW_BYTES = 16L * 1024 * 1024
+        /** Bytes per second to plan with until there is a measurement. */
+        private const val ASSUMED_RATE = 1024L * 1024
+        private const val MIN_RATE = 256L * 1024
+        private const val TAIL_BYTES = 16L * 1024 * 1024
+
         private val DEFAULT_TRACKERS = listOf(
             "udp://tracker.opentrackr.org:1337/announce",
             "udp://open.tracker.cl:1337/announce",

@@ -25,12 +25,13 @@ fun Stream.info(): StreamInfo {
 
 /** Best first: SDR 1080p, then 720p, other, 4K; direct (debrid) links and well-seeded torrents ahead of weak ones. */
 fun sortStreams(streams: List<Pair<String, Stream>>, preferAddon: String? = null, preferRes: String? = null): List<Pair<String, Stream>> =
-    streams.sortedWith(compareBy(
-        { (a, s) -> if (preferAddon != null && a == preferAddon && preferRes != null && s.info().res == preferRes) 0 else 1 },
-        { it.second.info().rank },
-        { if (it.second.url != null) 0 else 1 },
-        { -(it.second.info().seeders ?: 0) },
-    ))
+    // Parse each stream's text once, not on every comparison: the list is re-sorted as each addon answers.
+    streams.map { it to it.second.info() }.sortedWith(compareBy(
+        { (p, i) -> if (preferAddon != null && p.first == preferAddon && preferRes != null && i.res == preferRes) 0 else 1 },
+        { (_, i) -> i.rank },
+        { (p, _) -> if (p.second.url != null) 0 else 1 },
+        { (_, i) -> -(i.seeders ?: 0) },
+    )).map { it.first }
 
 /** The stream to auto-play, or null when nothing is clearly good enough (no 4K, torrents need a few seeders). */
 fun pickBest(streams: List<Pair<String, Stream>>, preferAddon: String? = null, preferRes: String? = null): Pair<String, Stream>? =

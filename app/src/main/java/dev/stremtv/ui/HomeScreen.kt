@@ -21,7 +21,10 @@ import androidx.compose.foundation.gestures.BringIntoViewSpec
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalConfiguration
-import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -55,13 +58,19 @@ val LocalContentFocus = androidx.compose.runtime.staticCompositionLocalOf<androi
 
 val SafeInsetStart = 44.dp
 
-/** Collapsed rail is ~76dp wide; content starts after the rail plus the safe inset. */
-val RailInset = 148.dp
+/** The sidebar is hidden (just the profile picture), so content starts right after the avatar column. */
+val RailInset = 76.dp
 
-/** Flat dark-gray page background used by every browse screen. */
-private val PageTop = Color(0xFF1C1C1F)
-private val PageBottom = Color(0xFF111113)
-internal val GrayBackground = Brush.verticalGradient(listOf(PageTop, PageBottom))
+/** Soft charcoal-to-black diagonal gradient (Apple TV style) used by every browse screen. */
+internal fun pageBrush(end: Offset = Offset.Infinite) = Brush.linearGradient(
+    0f to Color(0xFF3A3A3F),
+    0.45f to Color(0xFF222225),
+    1f to Color(0xFF0A0A0C),
+    start = Offset.Zero,
+    end = end,
+)
+
+internal val GrayBackground = pageBrush()
 
 /**
  * Home / Movies / Series / addon views. [type] filters rows by content type, [addon] by source addon.
@@ -141,72 +150,37 @@ private val RowScroll = object : BringIntoViewSpec {
     }
 }
 
-/** Room for the title, the meta line and a two-line description. */
-private val InfoHeaderHeight = 156.dp
-
-/** Soft fade below the info text; shelves rest just below it. */
-private val InfoFadeHeight = 24.dp
-
-/** Gray page: info for the focused title on top, shelves of portrait posters below. */
-@OptIn(ExperimentalTvMaterial3Api::class, ExperimentalFoundationApi::class)
+/** Gray page: shelves of 16:9 landscape cards, each with its title and category underneath (Apple TV style). */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun CatalogScreen(
     rows: List<CatalogRow>, progress: Map<String, Float>, onOpen: (MetaPreview) -> Unit,
     extra: State<Map<String, MetaPreview>> = remember { mutableStateOf(emptyMap()) },
     onFocusItem: (MetaPreview) -> Unit = {},
 ) {
-    // Read only inside Info so focus changes don't recompose the whole shelf list.
-    val focused = remember { mutableStateOf<MetaPreview?>(null) }
     val onFocusItemLatest by rememberUpdatedState(onFocusItem)
-    val onFocus = remember { { m: MetaPreview -> focused.value = m; onFocusItemLatest(m) } }
-    val fallback = rows.firstOrNull()?.items?.firstOrNull()
-
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
     var focusedRow by remember { mutableIntStateOf(0) }
-    val screenHeightPx = with(LocalDensity.current) { LocalConfiguration.current.screenHeightDp.dp.toPx() }
 
     // The shell draws GrayBackground behind every page, so the sidebar blur sees the same base everywhere.
-    Box(Modifier.fillMaxSize()) {
-        // The shelves fill the screen and scroll *under* the info area, instead of being clipped by it (which cut
-        // the previous row off in a hard strip). Focusing a row scrolls it to the same resting spot below the info.
-        CompositionLocalProvider(LocalBringIntoViewSpec provides NoAutoScroll) {
-            LazyColumn(
-                Modifier.fillMaxSize(),
-                state = listState,
-                contentPadding = PaddingValues(top = InfoHeaderHeight + InfoFadeHeight, bottom = 40.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                itemsIndexed(rows, key = { _, r -> r.title + r.source }) { i, row ->
-                    val onRowFocus = { m: MetaPreview ->
-                        onFocus(m)
-                        if (focusedRow != i) {
-                            focusedRow = i
-                            scope.launch { listState.animateScrollToItem(i) }
-                        }
-                    }
-                    Shelf(row, progress, onRowFocus, onOpen, firstFocus = if (i == 0) LocalContentFocus.current else null)
-                }
-            }
-        }
-        // Info area: solid page colour behind the text, fading out below it so shelves dissolve rather than get cut.
-        Box(
-            Modifier.fillMaxWidth().height(InfoHeaderHeight + InfoFadeHeight).drawBehind {
-                val solid = InfoHeaderHeight.toPx()
-                fun bgAt(y: Float) = lerp(PageTop, PageBottom, (y / screenHeightPx).coerceIn(0f, 1f))
-                drawRect(
-                    Brush.verticalGradient(
-                        0f to bgAt(0f),
-                        (solid / size.height) to bgAt(solid),
-                        1f to bgAt(size.height).copy(alpha = 0f),
-                    )
-                )
-            },
+    // The page scrolls row by row: focusing a row scrolls it to the top resting spot.
+    CompositionLocalProvider(LocalBringIntoViewSpec provides NoAutoScroll) {
+        LazyColumn(
+            Modifier.fillMaxSize(),
+            state = listState,
+            contentPadding = PaddingValues(top = 24.dp, bottom = 32.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Box(Modifier.fillMaxWidth().height(InfoHeaderHeight)) {
-                Column(Modifier.align(Alignment.BottomStart).padding(start = RailInset + 8.dp, bottom = 8.dp)) {
-                    Info(focused, fallback, extra)
+            itemsIndexed(rows, key = { _, r -> r.title + r.source }) { i, row ->
+                val onRowFocus = { m: MetaPreview ->
+                    onFocusItemLatest(m)
+                    if (focusedRow != i) {
+                        focusedRow = i
+                        scope.launch { listState.animateScrollToItem(i) }
+                    }
                 }
+                Shelf(row, progress, extra, onFocusItemLatest, onRowFocus, onOpen, firstFocus = if (i == 0) LocalContentFocus.current else null)
             }
         }
     }
@@ -215,22 +189,29 @@ fun CatalogScreen(
 @OptIn(ExperimentalTvMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 private fun Shelf(
-    row: CatalogRow, progress: Map<String, Float>, onFocus: (MetaPreview) -> Unit, onOpen: (MetaPreview) -> Unit,
+    row: CatalogRow, progress: Map<String, Float>, extra: State<Map<String, MetaPreview>>, onVisible: (MetaPreview) -> Unit, onFocus: (MetaPreview) -> Unit, onOpen: (MetaPreview) -> Unit,
     firstFocus: androidx.compose.ui.focus.FocusRequester? = null,
 ) {
     Column {
         Text(
             row.title, Modifier.padding(start = RailInset + 8.dp, bottom = 4.dp),
-            fontSize = 20.sp, fontWeight = FontWeight.Medium,
+            fontSize = 17.sp, fontWeight = FontWeight.Medium,
         )
         CompositionLocalProvider(LocalBringIntoViewSpec provides RowScroll) {
             LazyRow(
-                contentPadding = PaddingValues(start = RailInset + 8.dp, end = 56.dp, top = 16.dp, bottom = 16.dp),
-                horizontalArrangement = Arrangement.spacedBy(16.dp),
+                contentPadding = PaddingValues(start = RailInset + 8.dp, end = 56.dp, top = 10.dp, bottom = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
             ) {
                 itemsIndexed(row.items, key = { _, m -> m.type + m.id }) { i, m ->
-                    PosterCard(
-                        m,
+                    // Catalogs often ship portrait posters only; pull the addon's landscape backdrop as cards appear.
+                    LaunchedEffect(m.id) { onVisible(m) }
+                    val info = extra.value[m.id] ?: m
+                    // IMDb ids always have a 16:9 backdrop on Cinemeta's image host, even when the addon sends none.
+                    val full = if (info.background == null && info.id.startsWith("tt"))
+                        info.copy(background = "https://images.metahub.space/background/medium/${info.id}/img") else info
+                    LandscapeCard(
+                        full,
+                        subtitle = categoryOf(full, row.title),
                         modifier = if (i == 0 && firstFocus != null) Modifier.focusRequester(firstFocus) else Modifier,
                         progress = progress[m.id], onFocus = onFocus, onClick = { onOpen(m) },
                     )
@@ -240,23 +221,8 @@ private fun Shelf(
     }
 }
 
-@OptIn(ExperimentalTvMaterial3Api::class)
-@Composable
-private fun Info(focused: MutableState<MetaPreview?>, fallback: MetaPreview?, extra: State<Map<String, MetaPreview>>) {
-    val base = focused.value ?: fallback ?: return
-    val m = extra.value[base.id] ?: base
-    Column(Modifier.width(620.dp)) {
-        // Every line reserves its space (fixed line count, never absent) so the block keeps one height and
-        // the bottom-aligned text doesn't hop up and down as focus moves between titles.
-        Text(m.name, fontSize = 36.sp, fontWeight = FontWeight.Medium, maxLines = 1, minLines = 1, overflow = TextOverflow.Ellipsis)
-        Text(
-            listOfNotNull(m.type.replaceFirstChar { it.uppercase() }.takeIf { it.isNotBlank() }, m.releaseInfo, m.imdbRating?.let { "★ $it" })
-                .joinToString("  ·  ").ifEmpty { " " },
-            fontSize = 16.sp, color = TextSecondary, maxLines = 1, minLines = 1, modifier = Modifier.padding(top = 4.dp),
-        )
-        Text(
-            m.description ?: " ", fontSize = 16.sp, maxLines = 2, minLines = 2, overflow = TextOverflow.Ellipsis,
-            color = TextSecondary, modifier = Modifier.padding(top = 8.dp),
-        )
-    }
-}
+/** Category line under a card: its first genre, else the row it sits in ("Continue watching" -> content type). */
+private fun categoryOf(m: MetaPreview, rowTitle: String): String =
+    m.genres?.firstOrNull()
+        ?: m.type.replaceFirstChar { it.uppercase() }.takeIf { it.isNotBlank() }
+        ?: rowTitle

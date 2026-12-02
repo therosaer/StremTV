@@ -7,3 +7,4 @@
 -dontwarn org.openjsse.**
 -keep class org.libtorrent4j.** { *; }
 -dontwarn org.libtorrent4j.**
+-dontwarn com.google.mlkit.**

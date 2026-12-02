@@ -114,6 +114,7 @@ fun PlayerScreen(
     var url by remember { mutableStateOf(req.url) }
     var error by remember { mutableStateOf<String?>(null) }
     var info by remember { mutableStateOf("") }
+    val openedAt = remember(req) { android.os.SystemClock.elapsedRealtime() }
     var session by remember { mutableStateOf<dev.stremtv.data.TorrentEngine.Session?>(null) }
     var buffering by remember { mutableStateOf(true) }
     var hud by remember { mutableStateOf(prefs.hud) }
@@ -166,6 +167,12 @@ fun PlayerScreen(
             )
             .build().apply {
                 addListener(object : Player.Listener {
+                    private var firstFrame = false
+                    override fun onRenderedFirstFrame() {
+                        if (firstFrame) return
+                        firstFrame = true
+                        android.util.Log.i("TorrentEngine", "first frame ${android.os.SystemClock.elapsedRealtime() - openedAt}ms after opening the player")
+                    }
                     override fun onPlaybackStateChanged(state: Int) {
                         buffering = state == Player.STATE_BUFFERING || state == Player.STATE_IDLE
                         if (state == Player.STATE_ENDED) ended = true
@@ -249,7 +256,7 @@ fun PlayerScreen(
     // Subtitle lists: a quick generic query first, then one keyed on the file's hash so the exact release matches.
     LaunchedEffect(playUrl) {
         addonSubs = runCatching { loadSubtitles(null) }.getOrDefault(emptyList())
-        val vh: VideoHash? = withTimeoutOrNull(30_000) { computeVideoHash(http, playUrl) }
+        val vh: VideoHash? = withTimeoutOrNull(30_000) { computeVideoHash(http, session?.probeUrl ?: playUrl) }
         if (vh != null) {
             val name = session?.fileName ?: playUrl.substringAfterLast('/').substringBefore('?')
             val extra = "videoHash=${vh.hash}&videoSize=${vh.size}&filename=${java.net.URLEncoder.encode(name, "UTF-8")}"

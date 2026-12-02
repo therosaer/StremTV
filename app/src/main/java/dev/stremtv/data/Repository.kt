@@ -15,6 +15,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.serialization.builtins.ListSerializer
@@ -26,6 +28,12 @@ private val KEY_ADDONS = stringPreferencesKey("addons")
 private val KEY_EMAIL = stringPreferencesKey("email")
 
 private val CINEMETA = "https://v3-cinemeta.strem.io/manifest.json"
+
+/** Longest a single stream addon may take, start to finish. */
+private const val STREAM_TIMEOUT_MS = 15_000L
+
+/** One addon's answer to a stream search. */
+class StreamBatch(val addon: String, val streams: List<Pair<String, Stream>>)
 
 class Repository(private val context: Context, val http: OkHttpClient) {
     private val api = StremioApi(http)
@@ -157,20 +165,28 @@ class Repository(private val context: Context, val http: OkHttpClient) {
         error("No addon provided metadata")
     }
 
-    /** Query every stream addon in parallel and merge. Direct (url) and torrent (infoHash) streams are returned. */
-    suspend fun streams(type: String, videoId: String): List<Pair<String, Stream>> = coroutineScope {
+    /**
+     * Query every stream addon in parallel and emit each one's answer as it arrives (an empty list if it failed or took
+     * too long), so a slow addon never holds back the others. Direct (url) and torrent (infoHash) streams are returned.
+     */
+    fun streamBatches(type: String, videoId: String): Flow<StreamBatch> = channelFlow {
         val enc = videoId.replace(":", "%3A")
-        _addons.value.filter { it.supports("stream", type) }.map { addon ->
-            async {
-                runCatching {
-                    val json = http.getString("${addon.baseUrl}/stream/$type/$enc.json")
+        _addons.value.filter { it.supports("stream", type) }.forEach { addon ->
+            launch {
+                val found = runCatching {
+                    val json = http.getString("${addon.baseUrl}/stream/$type/$enc.json", STREAM_TIMEOUT_MS)
                     AppJson.decodeFromString(StreamResponse.serializer(), json).streams
                         .filter { !it.url.isNullOrBlank() || !it.infoHash.isNullOrBlank() }
                         .map { addon.manifest.name to it }
                 }.getOrDefault(emptyList())
+                send(StreamBatch(addon.manifest.name, found))
             }
-        }.awaitAll().flatten()
+        }
     }
+
+    /** Every addon's streams in one list, once all have answered or timed out. */
+    suspend fun streams(type: String, videoId: String): List<Pair<String, Stream>> =
+        streamBatches(type, videoId).toList().flatMap { it.streams }
 
     /** Subtitles from every addon that declares the "subtitles" resource (OpenSubtitles etc.), as Stremio does. */
     suspend fun subtitles(type: String, videoId: String, extra: String? = null): List<AddonSubtitle> = coroutineScope {

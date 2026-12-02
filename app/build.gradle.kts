@@ -13,8 +13,8 @@ android {
         applicationId = "dev.stremtv"
         minSdk = 24
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.0.1"
         // Ship only the resources we need.
         resourceConfigurations += listOf("en")
     }
@@ -53,6 +53,7 @@ dependencies {
     implementation(libs.media3.okhttp)
     implementation(libs.coil.compose)
     implementation(libs.okhttp)
+    implementation(libs.mlkit.text)
     implementation(libs.serialization.json)
     implementation(libs.coroutines.android)
     implementation(libs.ffmpeg)

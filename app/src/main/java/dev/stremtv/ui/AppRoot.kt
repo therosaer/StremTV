@@ -14,6 +14,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.TileMode
 import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
@@ -239,21 +240,26 @@ private fun MainShell(vm: AppViewModel, onOpen: (MetaPreview) -> Unit) {
                     glass && open -> Color(0x66101014)      // light dark tint over the blur
                     glass -> Color(0x990B0B0D)           // opening/closing: blurred and darker
                     open -> Color(0xE61C1C20)            // fallback: opaque-ish panel
-                    else -> Color(0xE60B0B0D)            // collapsed rail: dark enough that posters never fight the icons
+                    else -> Color.Transparent            // hidden: only the profile picture is visible
                 },
                 label = "panel",
             )
             // The panel's width is set here (the stock drawer items used to size it); only this one value animates.
-            val panelWidth by animateDpAsState(if (open) 278.dp else 80.dp, tween(180), label = "panelWidth")
+            val panelWidth by animateDpAsState(if (open) 278.dp else 44.dp, tween(180), label = "panelWidth")
+            // Hidden: just the avatar. The entries stay composed (but invisible) so pressing Left still focuses them,
+            // which is what opens the panel.
+            val hPad by animateDpAsState(if (open) 12.dp else 0.dp, tween(180), label = "panelPad")
+            val itemsAlpha by animateFloatAsState(if (open) 1f else 0f, tween(140), label = "itemsAlpha")
+            val borderColor by animateColorAsState(if (open) Hairline else Color.Transparent, label = "panelBorder")
             Box(
                 // Inset from the screen edges: many TVs overscan and crop the outer few percent.
-                Modifier.fillMaxHeight().padding(start = SafeInsetStart, top = 28.dp, bottom = 28.dp, end = 14.dp)
+                Modifier.fillMaxHeight().padding(start = if (open) SafeInsetStart else 28.dp, top = 28.dp, bottom = 28.dp, end = 14.dp)
                     .width(panelWidth)
                     .clip(RoundedCornerShape(36.dp))
                     .onGloballyPositioned { panelPos = it.positionInRoot() }
                     .border(
                         1.dp,
-                        SolidColor(Hairline),
+                        SolidColor(borderColor),
                         RoundedCornerShape(36.dp),
                     ),
             ) {
@@ -272,7 +278,7 @@ private fun MainShell(vm: AppViewModel, onOpen: (MetaPreview) -> Unit) {
                     .focusProperties { enter = { req(dest) } }
                     .focusGroup()
                     .onFocusChanged { sidebarHasFocus = it.hasFocus }
-                    .padding(horizontal = 12.dp, vertical = 16.dp)
+                    .padding(horizontal = hPad, vertical = 16.dp)
                     .onPreviewKeyEvent { e ->
                         if (e.key == Key.DirectionRight && e.type == KeyEventType.KeyDown) { exitSidebar(); true } else false
                     },
@@ -280,7 +286,7 @@ private fun MainShell(vm: AppViewModel, onOpen: (MetaPreview) -> Unit) {
                 // Header stays pinned; only the list below scrolls, so focus changes never push the avatar out of view.
                 ProfileHeader(vm.repo.userName, open)
                 Column(
-                    Modifier.weight(1f).verticalScroll(rememberScrollState()),
+                    Modifier.weight(1f).graphicsLayer { alpha = itemsAlpha }.verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                 SideItem(open, Icons.Filled.Search, "Search", dest == Dest.Search, Modifier.focusRequester(req(Dest.Search))) { go(Dest.Search) }
@@ -341,7 +347,7 @@ private fun ProfileHeader(name: String, open: Boolean) {
     }
     // Fixed height and no text wrapping: the name/time appear while the panel is still narrow, and wrapping into
     // many lines there made the header tall for a few frames, pushing the whole sidebar down before it snapped back.
-    Row(Modifier.padding(start = 4.dp, top = 4.dp, bottom = 24.dp).height(44.dp), verticalAlignment = Alignment.CenterVertically) {
+    Row(Modifier.padding(start = if (open) 4.dp else 0.dp, top = 4.dp, bottom = 24.dp).height(44.dp), verticalAlignment = Alignment.CenterVertically) {
         Box(Modifier.size(44.dp).clip(CircleShape).background(Color.White.copy(.14f)), Alignment.Center) {
             Text(name.take(1).uppercase().ifBlank { "?" }, fontSize = 20.sp, fontWeight = FontWeight.Medium)
         }

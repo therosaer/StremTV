@@ -50,8 +50,11 @@ suspend fun Call.await(): Response = suspendCancellableCoroutine { cont ->
     cont.invokeOnCancellation { runCatching { cancel() } }
 }
 
-suspend fun OkHttpClient.getString(url: String): String = withContext(Dispatchers.IO) {
-    newCall(Request.Builder().url(url).build()).await().use { r ->
+/** [timeoutMs] caps the whole call (connect, wait and body); without it only each connect/read step is limited. */
+suspend fun OkHttpClient.getString(url: String, timeoutMs: Long = 0): String = withContext(Dispatchers.IO) {
+    val call = newCall(Request.Builder().url(url).build())
+    call.timeout().timeout(timeoutMs, TimeUnit.MILLISECONDS)
+    call.await().use { r ->
         if (!r.isSuccessful) throw IOException("HTTP ${r.code} for $url")
         r.readText()
     }
